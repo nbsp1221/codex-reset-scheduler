@@ -3,11 +3,14 @@ import {
   copyFile,
   lstat,
   mkdir,
+  mkdtemp,
+  rename,
+  rm,
   readdir,
   readFile,
   realpath,
 } from "node:fs/promises";
-import { basename, dirname, join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { SafetyError } from "../domain/errors.js";
@@ -29,22 +32,47 @@ export async function installRuntimeSnapshot(
   const sha256 = await hashDirectory(source);
   const directory = join(paths.runtimeDirectory, `${VERSION}-${sha256}`);
   const entrypoint = join(directory, "cli.js");
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  await copyTree(source, directory);
-  if (!(await lstat(entrypoint)).isFile()) {
+  await mkdir(paths.runtimeDirectory, { recursive: true, mode: 0o700 });
+  const existing = await lstat(directory).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return null;
+  });
+  if (existing) {
+    if (!existing.isDirectory() || existing.isSymbolicLink())
+      throw new SafetyError(
+        "Invalid runtime directory.",
+        "unsafe_runtime_destination",
+      );
+    await verifySnapshot(directory, sha256);
+  } else {
+    // Arm and GC serialize publication. No worker can observe a partial tree.
+    const staging = await mkdtemp(join(paths.runtimeDirectory, ".prepare-"));
+    try {
+      await copyTree(source, staging);
+      await verifySnapshot(staging, sha256);
+      await rename(staging, directory);
+    } catch (error) {
+      await rm(staging, { recursive: true, force: true });
+      throw error;
+    }
+  }
+  return { version: VERSION, sha256, directory, entrypoint };
+}
+
+async function verifySnapshot(
+  directory: string,
+  expected: string,
+): Promise<void> {
+  if (!(await lstat(join(directory, "cli.js"))).isFile())
     throw new SafetyError(
       "Runtime snapshot has no CLI entrypoint.",
       "runtime_incomplete",
     );
-  }
-  const copiedHash = await hashDirectory(directory);
-  if (copiedHash !== sha256) {
+  if ((await hashDirectory(directory)) !== expected)
     throw new SafetyError(
       "Runtime snapshot hash mismatch.",
       "runtime_hash_mismatch",
     );
-  }
-  return { version: VERSION, sha256, directory, entrypoint };
 }
 
 export async function hashDirectory(directory: string): Promise<string> {
@@ -90,11 +118,5 @@ async function copyTree(source: string, destination: string): Promise<void> {
     const target = join(destination, relativePath);
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
     await copyFile(file, target);
-  }
-  if (basename(destination).length === 0) {
-    throw new SafetyError(
-      "Runtime destination is invalid.",
-      "unsafe_runtime_destination",
-    );
   }
 }

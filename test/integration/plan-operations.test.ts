@@ -6,6 +6,7 @@ import test from "node:test";
 
 import {
   disarmPlans,
+  readAuditLog,
   garbageCollect,
   planStatus,
   type OperationsDependencies,
@@ -201,3 +202,72 @@ async function createHarness(status: ResetPlan["status"]): Promise<{
     cleanup: () => rm(home, { recursive: true, force: true }),
   };
 }
+
+test("status isolates failed inspections and logs distinguish re-armed plans from corrupt lines", async (t) => {
+  const h = await createHarness("armed");
+  t.after(() => h.cleanup());
+  const { paths, scheduler } = h.dependencies;
+  const second = {
+    ...h.plan,
+    planId: "00000000-0000-4000-8000-000000000021",
+    status: "disarmed" as const,
+  };
+  await h.store.withLock(async (locked) => {
+    const state = locked.get();
+    await locked.save({
+      ...state,
+      plans: [h.plan, second],
+      revision: state.revision + 1,
+    });
+  });
+  await mkdir(paths.logDirectory, { recursive: true });
+  const event = {
+    timestamp: h.plan.updatedAt,
+    event: "plan-armed",
+    planSelector: h.plan.creditSelector,
+  };
+  await writeFile(
+    paths.auditLog,
+    JSON.stringify(event) + "\nprivate-corruption\n",
+  );
+  await writeFile(
+    paths.auditLog + ".v2",
+    [h.plan, second]
+      .map((plan) => JSON.stringify({ ...event, planId: plan.planId }))
+      .join("\n"),
+  );
+  const history = await readAuditLog(h.plan.planId, h.dependencies);
+  assert.deepEqual(history, {
+    events: [{ ...event, planId: h.plan.planId }],
+    unattributed: [event],
+    skipped: 1,
+  });
+  const status = await planStatus(undefined, {
+    ...h.dependencies,
+    scheduler: {
+      ...scheduler,
+      inspect: (plan) =>
+        plan.planId === second.planId
+          ? scheduler.inspect(plan)
+          : Promise.reject(new Error("permission denied")),
+    },
+  });
+  const issues = status.plans[0]?.issues;
+  assert.ok(issues);
+  assert.ok(issues.includes("scheduler_unknown"));
+  assert.ok(issues.includes("no_future_trigger"));
+  assert.ok(issues.includes("codex_missing"));
+  assert.equal(status.plans.length, 2);
+  assert.doesNotMatch(JSON.stringify(status), /private-corruption/u);
+});
+
+test("ambiguous attempts reject preview and actual disarm identically", async (t) => {
+  const h = await createHarness("attempting");
+  t.after(() => h.cleanup());
+  for (const dryRun of [true, false])
+    await assert.rejects(
+      disarmPlans({ plan: h.plan.planId, all: false, dryRun }, h.dependencies),
+      { code: "attempt_in_flight" },
+    );
+  assert.deepEqual(h.removed, []);
+});

@@ -39,10 +39,12 @@ export function decodeAccountResponse(value: unknown): ChatgptAccount {
     throw new ProtocolError("Reset credits require a ChatGPT Codex account.");
   }
   const email = nullableString(account.email, "account.email");
-  if (typeof account.planType !== "string") {
-    throw new ProtocolError("account.planType must be a string.");
-  }
-  return { type: "chatgpt", email, planType: account.planType };
+  return {
+    type: "chatgpt",
+    email,
+    planType:
+      typeof account.planType === "string" ? account.planType : "unknown",
+  };
 }
 
 export function decodeRateLimitsResponse(value: unknown): RateLimitsSnapshot {
@@ -57,11 +59,28 @@ export function decodeRateLimitsResponse(value: unknown): RateLimitsSnapshot {
     const codex = (byLimitId as Record<string, unknown>).codex;
     if (codex !== undefined) selected = codex;
   }
-  const limits = record(selected, "Codex rate limits");
+  const limits =
+    typeof selected === "object" && selected !== null
+      ? (selected as Record<string, unknown>)
+      : {};
+  let displayIncomplete =
+    limits.primary === undefined && limits.secondary === undefined;
+  function optionalWindow(value: unknown, label: string) {
+    try {
+      return decodeWindow(value, label);
+    } catch (error) {
+      if (!(error instanceof ProtocolError)) throw error;
+      displayIncomplete = true;
+      return null;
+    }
+  }
   return {
-    primary: decodeWindow(limits.primary, "primary"),
-    secondary: decodeWindow(limits.secondary, "secondary"),
-    resetCredits: decodeResetCredits(root.rateLimitResetCredits),
+    primary: optionalWindow(limits.primary, "primary"),
+    secondary: optionalWindow(limits.secondary, "secondary"),
+    resetCredits: decodeResetCredits(root.rateLimitResetCredits, () => {
+      displayIncomplete = true;
+    }),
+    ...(displayIncomplete ? { displayIncomplete: true } : {}),
   };
 }
 
@@ -82,7 +101,10 @@ function decodeWindow(value: unknown, label: string): RateLimitWindow | null {
   };
 }
 
-function decodeResetCredits(value: unknown): ResetCreditsSnapshot | null {
+function decodeResetCredits(
+  value: unknown,
+  warn: () => void,
+): ResetCreditsSnapshot | null {
   if (value === null || value === undefined) return null;
   const summary = record(value, "rateLimitResetCredits");
   const availableCount = integer(
@@ -99,7 +121,18 @@ function decodeResetCredits(value: unknown): ResetCreditsSnapshot | null {
       "rateLimitResetCredits.credits must be an array or null.",
     );
   }
-  const credits = summary.credits.map(decodeCredit);
+  const credits = summary.credits.map((value, index) => {
+    const item = record(value, `reset credit ${index}`);
+    if (
+      [item.title, item.description].some(
+        (field) => field != null && typeof field !== "string",
+      )
+    )
+      warn();
+    return decodeCredit(item, index);
+  });
+  if (new Set(credits.map((credit) => credit.id)).size !== credits.length)
+    throw new ProtocolError("Duplicate reset credit ID.");
   return {
     availableCount,
     credits,
@@ -107,8 +140,10 @@ function decodeResetCredits(value: unknown): ResetCreditsSnapshot | null {
   };
 }
 
-function decodeCredit(value: unknown, index: number): ResetCredit {
-  const item = record(value, `reset credit ${index}`);
+function decodeCredit(
+  item: Record<string, unknown>,
+  index: number,
+): ResetCredit {
   if (typeof item.id !== "string" || item.id.length === 0) {
     throw new ProtocolError(`reset credit ${index}.id must be non-empty.`);
   }
@@ -129,11 +164,8 @@ function decodeCredit(value: unknown, index: number): ResetCredit {
       item.expiresAt ?? null,
       `reset credit ${index}.expiresAt`,
     ),
-    title: nullableString(item.title ?? null, `reset credit ${index}.title`),
-    description: nullableString(
-      item.description ?? null,
-      `reset credit ${index}.description`,
-    ),
+    title: typeof item.title === "string" ? item.title : null,
+    description: typeof item.description === "string" ? item.description : null,
   };
 }
 

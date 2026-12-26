@@ -22,6 +22,12 @@ test("runtime snapshot is a private content-addressed copy", async () => {
     assert.equal(snapshot.sha256, await hashDirectory(snapshot.directory));
     assert.equal(await readFile(snapshot.entrypoint, "utf8"), "export {};\n");
     assert.doesNotMatch(snapshot.entrypoint, /source/);
+    assert.deepEqual(await installRuntimeSnapshot(paths, source), snapshot);
+    await writeFile(snapshot.entrypoint, "damaged");
+    await assert.rejects(installRuntimeSnapshot(paths, source), {
+      code: "runtime_hash_mismatch",
+    });
+    assert.equal(await readFile(snapshot.entrypoint, "utf8"), "damaged");
   } finally {
     await rm(home, { recursive: true, force: true });
   }

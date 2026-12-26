@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, isAbsolute } from "node:path";
 
 import { accountFingerprint } from "../codex/account.js";
 import { connectLiveCodex } from "../codex/live.js";
@@ -10,10 +10,20 @@ import {
   buildTriggerPlan,
   creditSelector,
   eligibleCredits,
-  selectCredit,
+  selectTargets,
+  uniqueTarget,
 } from "../domain/policy.js";
+import {
+  activateReplacement,
+  pendingReplacement,
+  replacementError,
+  replacementFor,
+  verifyOriginal,
+} from "./replacement.js";
 import type { InstallState, ResetCredit, ResetPlan } from "../domain/types.js";
-import { appendAuditEvent } from "../persistence/audit-log.js";
+import { reservesCredit } from "../domain/state-machine.js";
+import { isStandaloneEntry } from "../platform/executables.js";
+import { recordEvent } from "../persistence/audit-log.js";
 import {
   defaultCodexHome,
   managedPaths,
@@ -33,6 +43,7 @@ import type {
 
 export type ArmOptions = Readonly<{
   selector?: string;
+  replace?: string;
   all: boolean;
   beforeSeconds: number;
   dryRun: boolean;
@@ -46,8 +57,10 @@ export type ArmResult = Readonly<{
     expiresAt: string;
     triggerTimes: readonly string[];
     scheduler: string;
+    binding: "standalone" | "pinned";
   }>[];
   previews: readonly SchedulerPreview[];
+  warnings: readonly string[];
 }>;
 
 export type ArmDependencies = Readonly<{
@@ -65,6 +78,7 @@ export type ArmDependencies = Readonly<{
 
 export type ArmLiveCodex = Readonly<{
   executable: string;
+  target?: string;
   version: string;
   client: Readonly<{
     readAccount(): Promise<ChatgptAccount>;
@@ -92,12 +106,21 @@ export async function armResets(
   options: ArmOptions,
   dependencies = defaultArmDependencies(),
 ): Promise<ArmResult> {
-  if (options.all && options.selector !== undefined) {
+  if (
+    (options.all && options.selector !== undefined) ||
+    (options.replace !== undefined &&
+      (options.all || options.selector !== undefined))
+  ) {
     throw new SafetyError(
       "Use either --all or --credit, not both.",
       "invalid_arguments",
     );
   }
+  if (!isAbsolute(dependencies.codexHome))
+    throw new SafetyError(
+      "CODEX_HOME must be an absolute path.",
+      "invalid_codex_home",
+    );
   let live: ArmLiveCodex | undefined = await dependencies.connect();
   try {
     let [account, limits] = await Promise.all([
@@ -106,21 +129,47 @@ export async function armResets(
     ]);
     let now = dependencies.now();
     const nowSeconds = Math.floor(now.getTime() / 1_000);
-    const eligible = eligibleCredits(
+    const replacement =
+      options.replace === undefined
+        ? undefined
+        : replacementFor(
+            await dependencies.store.load(),
+            options.replace,
+            account,
+            dependencies,
+          );
+    const beforeSeconds = replacement
+      ? replacement.expiresAt - replacement.notBefore
+      : options.beforeSeconds;
+    const selection = replacement?.creditId ?? options.selector;
+    let selected = selectTargets(
       limits.resetCredits?.credits ?? null,
       nowSeconds,
+      options.all,
+      selection,
     );
-    let selected = options.all
-      ? eligible
-      : [selectCredit(eligible, options.selector)];
-    if (selected.length === 0) {
-      throw new SafetyError(
-        "No eligible detailed reset is available.",
-        "no_eligible_reset",
-      );
+    if (
+      replacement &&
+      (selected[0]?.id !== replacement.creditId ||
+        selected[0].expiresAt !== replacement.expiresAt ||
+        selected[0].grantedAt !== replacement.grantedAt ||
+        !limits.resetCredits?.detailsComplete)
+    ) {
+      throw replacementError();
     }
-
+    const warnings: string[] = [];
+    if (replacement) warnings.push(`Replacing plan ${replacement.planId}`);
+    if (limits.displayIncomplete || account.planType === "unknown")
+      warnings.push("display_fields_unavailable");
+    if (!limits.resetCredits?.detailsComplete)
+      warnings.push("incomplete_credit_details");
     if (options.dryRun || dependencies.confirm !== undefined) {
+      accountFingerprint(account, "preview");
+      checkReservations(
+        (await dependencies.store.load())?.plans ?? [],
+        selected,
+        replacement,
+      );
       const syntheticRuntime: RuntimeSnapshot = {
         version: "current",
         sha256: "dry-run",
@@ -142,7 +191,7 @@ export async function armResets(
           runtime: syntheticRuntime,
           live: previewLive,
           now,
-          beforeSeconds: options.beforeSeconds,
+          beforeSeconds,
           dependencies,
         }),
       );
@@ -155,6 +204,7 @@ export async function armResets(
             action(plan, syntheticRuntime, dependencies),
           ),
         ),
+        warnings,
       );
       if (options.dryRun) return preview;
 
@@ -164,6 +214,7 @@ export async function armResets(
       const approvedAccount = accountFingerprint(account, salt);
       const approvedExecutable = live.executable;
       const approvedVersion = live.version;
+      const approvedTarget = live.target;
       const approvedNode = dependencies.nodeExecutable;
       const approvedCodexHome = dependencies.codexHome;
       await dependencies.confirm?.(preview);
@@ -181,6 +232,7 @@ export async function armResets(
         accountFingerprint(account, salt) !== approvedAccount ||
         live.executable !== approvedExecutable ||
         live.version !== approvedVersion ||
+        live.target !== approvedTarget ||
         dependencies.nodeExecutable !== approvedNode ||
         dependencies.codexHome !== approvedCodexHome
       ) {
@@ -199,15 +251,10 @@ export async function armResets(
         limits.resetCredits.credits,
         Math.floor(now.getTime() / 1_000),
       );
-      const approvedIds = new Set(approved.map((credit) => credit.id));
       selected = approved.map((credit) => {
-        const matches = current.filter(
-          (candidate) => candidate.id === credit.id,
-        );
-        const match = matches[0];
+        uniqueTarget(limits.resetCredits?.credits ?? [], credit.id);
+        const match = current.find((item) => item.id === credit.id);
         if (
-          approvedIds.size !== approved.length ||
-          matches.length !== 1 ||
           match?.grantedAt !== credit.grantedAt ||
           match.expiresAt !== credit.expiresAt ||
           credit.expiresAt === null
@@ -218,16 +265,12 @@ export async function armResets(
           );
         }
         // Recheck scheduler timing after the prompt, before any state writes.
-        const trigger = buildTriggerPlan({
+        buildTriggerPlan({
+          platform: dependencies.paths.platform,
           expiresAt: credit.expiresAt,
-          beforeSeconds: options.beforeSeconds,
+          beforeSeconds,
           nowSeconds: Math.floor(now.getTime() / 1_000),
         });
-        normalizeTriggerTimes(
-          dependencies.paths.platform,
-          trigger.triggerTimes,
-          trigger.expiresAt,
-        );
         return credit;
       });
     }
@@ -238,25 +281,11 @@ export async function armResets(
     const { runtime, plans } = await dependencies.store.withLock(
       async (locked) => {
         const state = locked.get();
-        const activeIds = new Set(
-          state.plans
-            .filter(
-              (plan) =>
-                plan.attempt !== null ||
-                ["armed", "attempting", "settling", "paused"].includes(
-                  plan.status,
-                ),
-            )
-            .map((plan) => plan.creditId),
-        );
-        if (selected.some((credit) => activeIds.has(credit.id))) {
-          throw new SafetyError(
-            "A selected reset already has an active plan or a retained attempt.",
-            "already_armed",
-          );
-        }
+        if (replacement) verifyOriginal(state, replacement);
+        checkReservations(state.plans, selected, replacement);
         const fingerprint = accountFingerprint(account, state.accountSalt);
         const runtime = await dependencies.installRuntime(dependencies.paths);
+        now = dependencies.now();
         const plans = selected.map((credit) =>
           makePlan({
             credit,
@@ -264,79 +293,109 @@ export async function armResets(
             runtime,
             live: armedLive,
             now,
-            beforeSeconds: options.beforeSeconds,
+            beforeSeconds,
             dependencies,
           }),
         );
+        for (const plan of plans) checkRemaining(plan, dependencies.now());
         await locked.save({
           ...state,
           revision: state.revision + 1,
-          plans: [...state.plans, ...plans],
+          plans: [
+            ...state.plans,
+            ...plans.map((plan) =>
+              replacement ? pendingReplacement(plan) : plan,
+            ),
+          ],
         });
         return { runtime, plans };
       },
     );
 
-    try {
-      for (const plan of plans) {
-        await dependencies.scheduler.install(
-          plan,
-          action(plan, runtime, dependencies),
-        );
-        // Native registration runs outside the state lock. A concurrent disarm
-        // may have removed the artifact before registration finished. Recheck
-        // before declaring success; rollback removes any late registration. A
-        // worker may already have completed, which must not cancel other plans.
-        // Use an atomic snapshot: a worker can hold the write lock during IO.
-        // Disarm commits before removing artifacts, so any later disarm will
-        // remove this already-completed installation itself.
-        const installedState = await dependencies.store.load();
-        const stillRegistered = installedState?.plans.some(
-          (current) =>
-            current.planId === plan.planId && current.status !== "disarmed",
-        );
-        if (!stillRegistered) {
-          throw new SafetyError(
-            "Plan changed during scheduler installation.",
-            "plan_changed_during_install",
-          );
-        }
-        await appendAuditEvent(dependencies.paths.auditLog, {
-          timestamp: dependencies.now().toISOString(),
-          event: "plan-armed",
-          planSelector: plan.creditSelector,
-          status: "armed",
-        });
-      }
-    } catch (error) {
-      // An adapter may fail after writing an artifact but before returning.
-      // Remove every intended plan, including the currently failing one.
-      await Promise.allSettled(
-        plans.map((plan) => dependencies.scheduler.remove(plan)),
-      );
-      await pausePlans(
-        dependencies.store,
-        plans,
-        "scheduler_install_failed",
-        dependencies.now(),
-      );
-      throw error;
-    }
-    return result(
-      false,
+    return await registerPlans(
+      dependencies,
       plans,
-      plans.map((plan) =>
-        dependencies.scheduler.preview(
-          plan,
-          action(plan, runtime, dependencies),
-        ),
-      ),
+      runtime,
+      warnings,
+      replacement,
     );
   } finally {
     await live?.client.close();
   }
 }
 
+async function registerPlans(
+  dependencies: ArmDependencies,
+  plans: readonly ResetPlan[],
+  runtime: RuntimeSnapshot,
+  warnings: string[],
+  replacement?: ResetPlan,
+): Promise<ArmResult> {
+  const installed: ResetPlan[] = [];
+  const failed: RegistrationFailure[] = [];
+  for (const plan of plans) {
+    try {
+      checkRemaining(plan, dependencies.now());
+      await dependencies.scheduler.install(
+        plan,
+        action(plan, runtime, dependencies),
+      );
+      if (replacement) {
+        await activateReplacement(dependencies, replacement, plan);
+        if ((await removeRegistration(dependencies, replacement)) !== "removed")
+          warnings.push(`cleanup_required ${replacement.planId}`);
+      }
+    } catch (error) {
+      const cleanup = await recoverRegistration(dependencies, plan);
+      failed.push({
+        planId: plan.planId,
+        selector: plan.creditSelector,
+        reason:
+          error instanceof SafetyError
+            ? error.code
+            : "scheduler_install_failed",
+        cleanup,
+      });
+      continue;
+    }
+    // A worker may already hold the write lock. Only observe after registration.
+    const snapshot = await dependencies.store.load().catch(() => null);
+    const current = snapshot?.plans.find((item) => item.planId === plan.planId);
+    if (!current || current.status === "disarmed") {
+      const cleanup = current
+        ? await removeRegistration(dependencies, plan)
+        : "unverified";
+      failed.push({
+        planId: plan.planId,
+        selector: plan.creditSelector,
+        reason: current
+          ? "plan_changed_during_install"
+          : "registration_unverified",
+        cleanup,
+      });
+      continue;
+    }
+    installed.push(plan);
+    const logged = await recordEvent(dependencies.paths.auditLog, {
+      timestamp: dependencies.now().toISOString(),
+      event: "plan-armed",
+      planId: plan.planId,
+      planSelector: plan.creditSelector,
+      status: current.status,
+    });
+    if (!logged) warnings.push(`audit_write_failed ${plan.planId}`);
+  }
+  const report = result(
+    false,
+    installed,
+    installed.map((plan) =>
+      dependencies.scheduler.preview(plan, action(plan, runtime, dependencies)),
+    ),
+    warnings,
+  );
+  if (failed.length) throw new RegistrationError(report, failed);
+  return report;
+}
 function makePlan(options: {
   credit: ResetCredit;
   accountFingerprint: string;
@@ -353,16 +412,13 @@ function makePlan(options: {
       "missing_expiry",
     );
   const trigger = buildTriggerPlan({
+    platform: options.dependencies.paths.platform,
     expiresAt,
     beforeSeconds: options.beforeSeconds,
     nowSeconds: Math.floor(options.now.getTime() / 1_000),
   });
   const planId = randomUUID();
-  const triggerTimes = normalizeTriggerTimes(
-    options.dependencies.paths.platform,
-    trigger.triggerTimes,
-    expiresAt,
-  );
+  const { triggerTimes } = trigger;
   return {
     planId,
     status: "armed",
@@ -390,25 +446,6 @@ function makePlan(options: {
     createdAt: options.now.toISOString(),
     updatedAt: options.now.toISOString(),
   };
-}
-
-function normalizeTriggerTimes(
-  platform: ManagedPaths["platform"],
-  triggerTimes: readonly number[],
-  expiresAt: number,
-): readonly number[] {
-  if (platform !== "launchd") return triggerTimes;
-  const rounded = triggerTimes
-    .map((time) => Math.ceil(time / 60) * 60)
-    .filter((time) => time < expiresAt - 30);
-  const unique = [...new Set(rounded)].toSorted((left, right) => left - right);
-  if (unique.length === 0) {
-    throw new SafetyError(
-      "No safe minute-resolution launchd trigger remains.",
-      "no_safe_trigger",
-    );
-  }
-  return unique;
 }
 
 function action(
@@ -466,43 +503,123 @@ function result(
   dryRun: boolean,
   plans: readonly ResetPlan[],
   previews: readonly SchedulerPreview[],
+  warnings: readonly string[],
 ): ArmResult {
   return {
     dryRun,
+    warnings,
     plans: plans.map((plan) => ({
       planId: plan.planId,
       selector: plan.creditSelector,
       expiresAt: new Date(plan.expiresAt * 1_000).toISOString(),
       triggerTimes: plan.scheduler.triggerTimesUtc,
       scheduler: plan.scheduler.platform,
+      binding: isStandaloneEntry(plan.codexExecutable)
+        ? "standalone"
+        : "pinned",
     })),
     previews,
   };
 }
 
-async function pausePlans(
-  store: StateStore,
-  plans: readonly ResetPlan[],
-  reason: string,
-  now: Date,
-): Promise<void> {
-  const ids = new Set(plans.map((plan) => plan.planId));
-  await store.withLock(async (locked) => {
-    const state = locked.get();
-    const next: InstallState = {
-      ...state,
-      revision: state.revision + 1,
-      plans: state.plans.map((plan) =>
-        ids.has(plan.planId) && plan.status === "armed"
-          ? {
-              ...plan,
-              status: "paused",
-              terminalReason: reason,
-              updatedAt: now.toISOString(),
-            }
-          : plan,
-      ),
-    };
-    await locked.save(next);
-  });
+type RegistrationFailure = {
+  planId: string;
+  selector: string;
+  reason: string;
+  cleanup: string;
+};
+
+export class RegistrationError extends SafetyError {
+  constructor(
+    readonly registered: ArmResult,
+    readonly failed: readonly RegistrationFailure[],
+  ) {
+    super(
+      "One or more schedule registrations failed. Check status before retrying.",
+      "registration_failed",
+    );
+  }
+}
+
+export function checkReservations(
+  existing: readonly ResetPlan[],
+  selected: readonly ResetCredit[],
+  replacement?: ResetPlan,
+): void {
+  const reserved = new Set(
+    existing
+      .filter((p) => p.planId !== replacement?.planId && reservesCredit(p))
+      .map((plan) => plan.creditId),
+  );
+  if (selected.some((credit) => reserved.has(credit.id)))
+    throw new SafetyError(
+      "A selected reset already has an active plan or a retained attempt.",
+      "already_armed",
+    );
+}
+
+function checkRemaining(plan: ResetPlan, now: Date): void {
+  if (
+    !plan.scheduler.triggerTimesUtc.some(
+      (time) => Date.parse(time) > now.getTime(),
+    )
+  )
+    throw new SafetyError("No future trigger remains.", "no_safe_trigger");
+}
+
+async function removeRegistration(
+  dependencies: ArmDependencies,
+  plan: ResetPlan,
+): Promise<string> {
+  try {
+    await dependencies.scheduler.remove(plan);
+    return "removed";
+  } catch {
+    return "cleanup_required";
+  }
+}
+
+async function recoverRegistration(
+  dependencies: ArmDependencies,
+  plan: ResetPlan,
+): Promise<string> {
+  // Stop idle work before removal. Never take away a retained attempt's triggers.
+  try {
+    const removable = await dependencies.store.withLock(async (locked) => {
+      const state = locked.get();
+      const current = state.plans.find((item) => item.planId === plan.planId);
+      if (
+        !current ||
+        current.attempt ||
+        ["attempting", "settling"].includes(current.status)
+      )
+        return false;
+      const pending =
+        current.status === "paused" &&
+        current.terminalReason === "replacement_pending";
+      if (current.status === "armed" || pending) {
+        const next: InstallState = {
+          ...state,
+          revision: state.revision + 1,
+          plans: state.plans.map((item) =>
+            item === current
+              ? {
+                  ...item,
+                  status: pending ? "disarmed" : "paused",
+                  terminalReason: "scheduler_install_failed",
+                  updatedAt: dependencies.now().toISOString(),
+                }
+              : item,
+          ),
+        };
+        await locked.save(next);
+      }
+      return true;
+    });
+    return removable
+      ? await removeRegistration(dependencies, plan)
+      : "preserved";
+  } catch {
+    return "unverified";
+  }
 }

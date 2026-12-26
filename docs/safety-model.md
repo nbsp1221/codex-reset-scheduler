@@ -52,6 +52,19 @@ the attempt, permitting a subsequent logical attempt or cancellation/re-arming.
 | timeout, EOF, crash | retain `attempting` and the same UUID                            |
 | unknown outcome     | fail as ambiguous; do not select another credit                  |
 
+## Failure evidence
+
+New workers write plan-scoped events to `events.jsonl.v2` so earlier readers can
+keep using their original log format. `logs` reads both streams and their
+rotated backups. Ambiguous historical rows appear under `unattributed` when the
+same credit has multiple plans. `skipped` counts malformed lines.
+
+The worker saves the response transition before logging `consume-result` and
+performing the follow-up read. A `reset` or `alreadyRedeemed` response therefore
+records `settling` first. A subsequent `settled` event records authoritative
+retirement. A missing log entry alone cannot establish whether delivery took
+place. The persisted attempt remains authoritative even if logging fails.
+
 ## Detail truncation
 
 The backend may report an `availableCount` larger than the returned detail list.

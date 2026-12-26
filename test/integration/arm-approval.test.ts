@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -417,3 +417,180 @@ async function makeFixture() {
     },
   };
 }
+
+test("duplicate details and relative homes fail before any write", async () => {
+  await withFixture(async ({ current, dependencies, assertNoWrites }) => {
+    current.credits = [approved, approved];
+    for (const dryRun of [true, false]) {
+      await assert.rejects(
+        armResets({ ...options, all: true, dryRun }, dependencies),
+        { code: "duplicate_credit" },
+      );
+    }
+    await assert.rejects(
+      armResets(options, { ...dependencies, codexHome: "relative" }),
+      { code: "invalid_codex_home" },
+    );
+    await assertNoWrites();
+  });
+});
+
+test("dry-run detects an active reservation and audit failure never rolls it back", async () => {
+  await withFixture(async ({ dependencies, current }) => {
+    await mkdir(dependencies.paths.auditLog + ".v2", { recursive: true });
+    const result = await armResets(options, dependencies);
+    assert.match(result.warnings.join(" "), /audit_write_failed/u);
+    assert.equal((await dependencies.store.load())?.plans[0]?.status, "armed");
+    await assert.rejects(
+      armResets({ ...options, dryRun: true }, dependencies),
+      { code: "already_armed" },
+    );
+    assert.equal(current.installs, 1);
+  });
+});
+
+for (const failure of ["none", "install", "disarm", "attempt"]) {
+  test(`replacement holds new worker paused until switch (${failure})`, async () => {
+    await withFixture(async ({ current, dependencies }) => {
+      const first = await armResets(
+        { ...options, beforeSeconds: 900 },
+        dependencies,
+      );
+      const original = first.plans[0];
+      assert.ok(original);
+      const request = { ...options, replace: original.planId };
+      current.executable = "/synthetic/updated";
+      const before = await dependencies.store.load();
+      assert.ok(before);
+      const preview = await armResets(
+        { ...request, dryRun: true },
+        dependencies,
+      );
+      assert.deepEqual(preview.plans[0]?.triggerTimes, original.triggerTimes);
+      assert.deepEqual(await dependencies.store.load(), before);
+      const removed: string[] = [];
+      const operation = armResets(request, {
+        ...dependencies,
+        scheduler: {
+          ...dependencies.scheduler,
+          remove: (plan) => {
+            removed.push(plan.planId);
+            return Promise.resolve();
+          },
+          install: async () => {
+            assert.deepEqual(
+              (await dependencies.store.load())?.plans.map((p) => p.status),
+              ["armed", "paused"],
+            );
+            if (failure === "install") throw new Error("synthetic failure");
+            if (failure === "disarm" || failure === "attempt")
+              await dependencies.store.withLock(async (locked) => {
+                const state = locked.get();
+                await locked.save({
+                  ...state,
+                  revision: state.revision + 1,
+                  plans: state.plans.map((p, i) =>
+                    i
+                      ? p
+                      : failure === "disarm"
+                        ? { ...p, status: "disarmed" }
+                        : {
+                            ...p,
+                            status: "attempting",
+                            attempt: {
+                              idempotencyKey:
+                                "00000000-0000-4000-8000-000000000005",
+                              startedAt: now.toISOString(),
+                              lastTriedAt: null,
+                              tryCount: 0,
+                            },
+                          },
+                  ),
+                });
+              });
+          },
+        },
+      });
+      if (failure === "none") await operation;
+      else await assert.rejects(operation, { code: "registration_failed" });
+      const state = await dependencies.store.load();
+      const [old, next] = state?.plans ?? [];
+      assert.ok(old && next);
+      assert.equal(next.status, failure === "none" ? "armed" : "disarmed");
+      assert.equal(next.notBefore, old.notBefore);
+      assert.equal(next.codexExecutable, current.executable);
+      assert.equal(
+        old.status,
+        failure === "install"
+          ? "armed"
+          : failure === "attempt"
+            ? "attempting"
+            : "disarmed",
+      );
+      assert.deepEqual(removed, [
+        failure === "none" ? old.planId : next.planId,
+      ]);
+    });
+  });
+}
+
+test("replacement refuses changed account, credit terms and incomplete details", async () => {
+  await withFixture(async ({ current, dependencies }) => {
+    const first = await armResets(options, dependencies);
+    const original = first.plans[0];
+    assert.ok(original);
+    const request = { ...options, replace: original.planId };
+    const before = await dependencies.store.load();
+    current.email = "other@example.invalid";
+    await assert.rejects(armResets(request, dependencies), {
+      code: "replacement_changed",
+    });
+    current.email = "synthetic@example.invalid";
+    current.credits = [{ ...approved, expiresAt: seconds + 7300 }];
+    await assert.rejects(armResets(request, dependencies), {
+      code: "replacement_changed",
+    });
+    current.credits = [approved];
+    current.detailsComplete = false;
+    await assert.rejects(armResets(request, dependencies), {
+      code: "replacement_changed",
+    });
+    assert.deepEqual(await dependencies.store.load(), before);
+  });
+});
+
+test("time spent preparing a runtime cannot authorize an expired schedule", async () => {
+  await withFixture(async ({ current, dependencies }) => {
+    await assert.rejects(
+      armResets(options, {
+        ...dependencies,
+        installRuntime: async (paths) => {
+          const runtime = await dependencies.installRuntime(paths);
+          current.now = new Date((seconds + 7200) * 1000);
+          return runtime;
+        },
+      }),
+      { code: "insufficient_scheduler_lead" },
+    );
+    assert.equal(current.installs, 0);
+    assert.deepEqual((await dependencies.store.load())?.plans, []);
+  });
+});
+
+test("a changed standalone release during approval needs fresh review even at the same version", async () => {
+  await withFixture(async ({ dependencies, assertNoWrites }) => {
+    let target = "/synthetic/A";
+    await assert.rejects(
+      armResets(options, {
+        ...dependencies,
+        connect: async () => ({ ...(await dependencies.connect()), target }),
+        confirm: () => {
+          target = "/synthetic/B";
+          return Promise.resolve();
+        },
+      }),
+      { code: "approval_context_changed" },
+    );
+    await assertNoWrites();
+  });
+});

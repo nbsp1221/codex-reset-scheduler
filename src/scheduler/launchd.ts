@@ -60,7 +60,8 @@ export class LaunchdScheduler implements SchedulerAdapter {
       },
     );
     await this.#run("/bin/launchctl", preview.registration.arguments);
-    if (!(await this.inspect(plan)).installed)
+    const inspection = await this.inspect(plan);
+    if (!inspection.installed || !inspection.enabled)
       throw new Error("launchd read-back failed");
   }
 
@@ -73,9 +74,26 @@ export class LaunchdScheduler implements SchedulerAdapter {
         allowFailure: true,
       },
     );
+    const disabled = await this.#run(
+      "/bin/launchctl",
+      ["print-disabled", `gui/${this.#uid}`],
+      { allowFailure: true },
+    );
+    const setting = disabled.stdout
+      .split("\n")
+      .find((line) => line.includes(`"${label}"`));
     return {
+      unknown:
+        disabled.exitCode !== 0 ||
+        (result.exitCode !== 0 &&
+          !/could not find service/iu.test(result.stderr)),
+      node: /^\s*program = (.+)$/mu.exec(result.stdout)?.[1],
+      lastResult: /^\s*last exit code = (\d+)/mu.exec(result.stdout)?.[1],
       installed: result.exitCode === 0,
-      enabled: result.exitCode === 0,
+      enabled:
+        result.exitCode === 0 &&
+        !setting?.includes("disabled") &&
+        !setting?.includes("=> true"),
       detail:
         result.exitCode === 0
           ? "registered LaunchAgent"
@@ -85,13 +103,18 @@ export class LaunchdScheduler implements SchedulerAdapter {
 
   async remove(plan: ResetPlan): Promise<void> {
     const label = labelFor(plan.planId);
-    await this.#run(
+    const removal = await this.#run(
       "/bin/launchctl",
       ["bootout", `gui/${this.#uid}/${label}`],
       {
         allowFailure: true,
       },
     );
+    if (removal.exitCode !== 0) {
+      const inspection = await this.inspect(plan);
+      if (inspection.installed || inspection.unknown)
+        throw new Error("LaunchAgent removal unverified");
+    }
     await rm(join(this.#paths.schedulerDirectory, `${label}.plist`), {
       force: true,
     });

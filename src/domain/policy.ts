@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { SafetyError } from "./errors.js";
-import type { ResetCredit, TriggerPlan } from "./types.js";
+import type { ResetCredit, TriggerPlan, SchedulerPlatform } from "./types.js";
 
 const MIN_BEFORE_SECONDS = 120;
 const MAX_BEFORE_SECONDS = 7 * 24 * 60 * 60;
@@ -9,6 +9,36 @@ const MIN_SCHEDULER_LEAD_SECONDS = 30;
 
 export function creditSelector(creditId: string): string {
   return createHash("sha256").update(creditId).digest("hex").slice(0, 12);
+}
+
+export function uniqueTarget(
+  credits: readonly ResetCredit[],
+  id: string,
+): ResetCredit | undefined {
+  const matches = credits.filter((credit) => credit.id === id);
+  if (matches.length > 1)
+    throw new SafetyError(
+      "Duplicate reset details. Please review and arm again.",
+      "duplicate_credit",
+    );
+  return matches[0];
+}
+
+export function selectTargets(
+  details: readonly ResetCredit[] | null,
+  nowSeconds: number,
+  all: boolean,
+  selector?: string,
+): readonly ResetCredit[] {
+  const eligible = eligibleCredits(details, nowSeconds);
+  if (!details || !eligible.length)
+    throw new SafetyError(
+      "No eligible detailed reset is available.",
+      "no_eligible_reset",
+    );
+  const targets = all ? eligible : [selectCredit(eligible, selector)];
+  for (const credit of targets) uniqueTarget(details, credit.id);
+  return targets;
 }
 
 export function eligibleCredits(
@@ -57,6 +87,7 @@ export function buildTriggerPlan(options: {
   expiresAt: number;
   beforeSeconds: number;
   nowSeconds: number;
+  platform?: SchedulerPlatform;
 }): TriggerPlan {
   const { expiresAt, beforeSeconds, nowSeconds } = options;
   if (expiresAt - nowSeconds <= MIN_SCHEDULER_LEAD_SECONDS) {
@@ -75,7 +106,7 @@ export function buildTriggerPlan(options: {
     expiresAt - 60,
   ];
   if (immediate) candidates.push(nowSeconds + 5);
-  const triggerTimes = [...new Set(candidates)]
+  let triggerTimes = [...new Set(candidates)]
     .filter(
       (candidate) =>
         candidate >= notBefore &&
@@ -83,6 +114,11 @@ export function buildTriggerPlan(options: {
         candidate < expiresAt - MIN_SCHEDULER_LEAD_SECONDS,
     )
     .toSorted((left, right) => left - right);
+  if (options.platform === "launchd") {
+    triggerTimes = [
+      ...new Set(triggerTimes.map((time) => Math.ceil(time / 60) * 60)),
+    ].filter((time) => time < expiresAt - MIN_SCHEDULER_LEAD_SECONDS);
+  }
   if (triggerTimes.length === 0) {
     throw new SafetyError(
       "No safe scheduler trigger remains before expiry.",

@@ -55,7 +55,8 @@ export class WindowsScheduler implements SchedulerAdapter {
         preview.registration.executable,
         preview.registration.arguments,
       );
-      if (!(await this.inspect(plan)).installed)
+      const inspection = await this.inspect(plan);
+      if (!inspection.installed || (!inspection.unknown && !inspection.enabled))
         throw new Error("Task Scheduler read-back failed");
     } finally {
       await rm(file.path, { force: true });
@@ -71,9 +72,24 @@ export class WindowsScheduler implements SchedulerAdapter {
         allowFailure: true,
       },
     );
+    const xml = result.stdout.replaceAll("\0", "");
+    const node = /<Command>([^<]+)<\/Command>/u
+      .exec(xml)?.[1]
+      ?.replaceAll("&amp;", "&")
+      .replaceAll("&lt;", "<")
+      .replaceAll("&gt;", ">");
+    const settings = /<Settings>([\s\S]*?)<\/Settings>/u.exec(xml)?.[1];
     return {
+      node,
+      unknown:
+        result.exitCode !== 0
+          ? !/cannot find the file specified/iu.test(result.stderr)
+          : !settings,
       installed: result.exitCode === 0,
-      enabled: result.exitCode === 0,
+      enabled:
+        result.exitCode === 0 &&
+        settings !== undefined &&
+        !settings.includes("<Enabled>false</Enabled>"),
       detail:
         result.exitCode === 0
           ? "registered current-user task"
@@ -82,13 +98,18 @@ export class WindowsScheduler implements SchedulerAdapter {
   }
 
   async remove(plan: ResetPlan): Promise<void> {
-    await this.#run(
+    const removal = await this.#run(
       "schtasks.exe",
       ["/Delete", "/TN", taskName(plan.planId), "/F"],
       {
         allowFailure: true,
       },
     );
+    if (removal.exitCode !== 0) {
+      const inspection = await this.inspect(plan);
+      if (inspection.installed || inspection.unknown)
+        throw new Error("Task removal unverified");
+    }
     await this.#removeFolderIfEmpty();
   }
 

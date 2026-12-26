@@ -9,6 +9,7 @@ const ALLOWED_KEYS = new Set([
   "timestamp",
   "event",
   "planSelector",
+  "planId",
   "status",
   "outcome",
   "errorCode",
@@ -17,6 +18,9 @@ const ALLOWED_EVENTS = new Set([
   "plan-armed",
   "consume-ambiguous",
   "consume-result",
+  "worker-failed",
+  "settled",
+  "check-deferred",
 ]);
 const PLAN_STATUSES = new Set<PlanStatus>([
   "armed",
@@ -37,12 +41,36 @@ const OUTCOMES = new Set<ConsumeOutcome>([
 
 export type AuditEvent = Readonly<{
   timestamp: string;
-  event: "plan-armed" | "consume-ambiguous" | "consume-result";
+  event:
+    | "plan-armed"
+    | "consume-ambiguous"
+    | "consume-result"
+    | "worker-failed"
+    | "settled"
+    | "check-deferred";
+  planId?: string;
   planSelector?: string;
   status?: PlanStatus;
   outcome?: ConsumeOutcome;
   errorCode?: string;
 }>;
+
+// Older CLI readers reject new keys and event types in their shared stream.
+export function planLog(path: string): string {
+  return path + ".v2";
+}
+
+export async function recordEvent(
+  path: string,
+  event: AuditEvent,
+): Promise<boolean> {
+  try {
+    await appendAuditEvent(planLog(path), event);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function appendAuditEvent(
   path: string,
@@ -70,6 +98,12 @@ export function decodeAuditEvent(value: unknown): AuditEvent {
     throw new ProtocolError("Audit event contains an unknown field.");
   requiredString(event.timestamp, "timestamp");
   requiredString(event.event, "event");
+  optionalString(event.planId, "planId");
+  if (
+    event.planId !== undefined &&
+    !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(event.planId)
+  )
+    throw new ProtocolError("Audit plan ID is invalid.");
   optionalString(event.planSelector, "planSelector");
   optionalString(event.status, "status");
   optionalString(event.outcome, "outcome");

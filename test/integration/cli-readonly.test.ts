@@ -256,3 +256,22 @@ test("invalid CLI options keep human parse errors even when JSON is requested", 
     assert.match(stderr.join(""), /^codex-reset-scheduler: /u);
   }
 });
+
+for (const args of [
+  ["arm", "--plan", "synthetic", "--yes"],
+  ["disarm", "--all", "--credit", "synthetic", "--yes"],
+  ["arm", "--credit", "first", "--credit", "second", "--yes"],
+  ["arm", "--replace", "synthetic", "--before", "2m", "--yes"],
+  ["gc", "--plan", "synthetic"],
+  ["status", "--refresh"],
+]) {
+  test(`invalid selection rejected before IO: ${args.join(" ")}`, async () => {
+    const { dependencies, stderr } = harness();
+    const result = await runCli([...args, "--json"], {
+      ...dependencies,
+      connect: () => assert.fail("no connection allowed"),
+    });
+    assert.equal(result, 1);
+    assert.match(stderr.join(""), /invalid_arguments/u);
+  });
+}

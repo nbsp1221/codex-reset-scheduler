@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   armResets,
+  RegistrationError,
   type ArmDependencies,
 } from "../../src/application/arm-service.js";
 import { disarmPlans } from "../../src/application/plan-operations.js";
@@ -88,9 +89,10 @@ for (const fail of [false, true]) {
     try {
       await assert.rejects(
         armResets(options, dependencies),
-        fail
-          ? /synthetic install failure/
-          : /changed during scheduler installation/,
+        (error: unknown) =>
+          error instanceof RegistrationError &&
+          error.failed[0]?.reason ===
+            (fail ? "scheduler_install_failed" : "plan_changed_during_install"),
       );
       assert.equal(
         (await dependencies.store.load())?.plans[0]?.status,
@@ -144,7 +146,14 @@ for (const status of [
     try {
       await assert.rejects(
         armResets(options, dependencies),
-        /synthetic install failure/,
+        (error: unknown) => {
+          assert.ok(error instanceof RegistrationError);
+          const failure = error.failed[0];
+          assert.equal(failure?.reason, "scheduler_install_failed");
+          if (status === "attempting" || status === "settling")
+            assert.equal(failure.cleanup, "preserved");
+          return true;
+        },
       );
       const persisted = (await dependencies.store.load())?.plans[0];
       assert.equal(persisted?.status, status);

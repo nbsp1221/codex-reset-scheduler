@@ -107,6 +107,16 @@ export function expirePlan(plan: ResetPlan, now: Date): ResetPlan {
   );
 }
 
+export function isTerminal(plan: ResetPlan): boolean {
+  return ["succeeded", "expired", "unavailable", "disarmed"].includes(
+    plan.status,
+  );
+}
+
+export function reservesCredit(plan: ResetPlan): boolean {
+  return !isTerminal(plan) || plan.attempt !== null;
+}
+
 export function disarmPlan(plan: ResetPlan, now: Date): ResetPlan {
   // A safety pause does not resolve an earlier transport failure. Older paused
   // records do not identify their previous phase, so retain them conservatively.
@@ -123,7 +133,7 @@ export function disarmPlan(plan: ResetPlan, now: Date): ResetPlan {
       "attempt_in_flight",
     );
   }
-  if (plan.status === "disarmed") return plan;
+  if (isTerminal(plan)) return plan;
   return updated(
     plan,
     { status: "disarmed", terminalReason: "user_disarmed" },

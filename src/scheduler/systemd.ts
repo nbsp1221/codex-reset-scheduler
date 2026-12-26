@@ -61,7 +61,11 @@ export class SystemdScheduler implements SchedulerAdapter {
       `${preview.artifactId}.timer`,
     ]);
     const inspection = await this.inspect(plan);
-    if (!inspection.installed || !inspection.enabled)
+    if (
+      !inspection.installed ||
+      !inspection.enabled ||
+      inspection.active === false
+    )
       throw new Error("systemd timer read-back failed");
   }
 
@@ -77,26 +81,38 @@ export class SystemdScheduler implements SchedulerAdapter {
       ],
       { allowFailure: true },
     );
+    const service = await this.#run(
+      "systemctl",
+      ["--user", "show", `${name}.service`, "--property=ExecStart,Result"],
+      { allowFailure: true },
+    );
+    const loaded = result.stdout.includes("LoadState=loaded");
     return {
-      installed:
-        result.exitCode === 0 && result.stdout.includes("LoadState=loaded"),
+      unknown:
+        result.exitCode !== 0 && !result.stdout.includes("LoadState=not-found"),
+      active: result.stdout.includes("ActiveState=active"),
+      node: /\bpath=(.+?) ;/u.exec(service.stdout)?.[1],
+      lastResult: /^Result=([\w-]+)$/mu.exec(service.stdout)?.[1],
+      installed: result.exitCode === 0 && loaded,
       enabled: result.stdout.includes("UnitFileState=enabled"),
-      detail:
-        result.exitCode === 0
-          ? "loaded user timer"
-          : "user timer not registered",
+      detail: loaded ? "loaded user timer" : "user timer not registered",
     };
   }
 
   async remove(plan: ResetPlan): Promise<void> {
     const name = artifactName(plan.planId);
-    await this.#run(
+    const disabled = await this.#run(
       "systemctl",
       ["--user", "disable", "--now", `${name}.timer`],
       {
         allowFailure: true,
       },
     );
+    if (disabled.exitCode !== 0) {
+      const inspection = await this.inspect(plan);
+      if (inspection.installed || inspection.unknown)
+        throw new Error("Timer removal unverified");
+    }
     await Promise.all([
       rm(join(this.#paths.schedulerDirectory, `${name}.service`), {
         force: true,
@@ -105,9 +121,7 @@ export class SystemdScheduler implements SchedulerAdapter {
         force: true,
       }),
     ]);
-    await this.#run("systemctl", ["--user", "daemon-reload"], {
-      allowFailure: true,
-    });
+    await this.#run("systemctl", ["--user", "daemon-reload"]);
   }
 }
 

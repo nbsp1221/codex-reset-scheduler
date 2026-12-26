@@ -19,6 +19,10 @@ export type SchedulerPreview = Readonly<{
 
 export type SchedulerInspection = Readonly<{
   installed: boolean;
+  active?: boolean;
+  unknown?: boolean;
+  node?: string | undefined;
+  lastResult?: string | undefined;
   enabled: boolean;
   detail: string;
 }>;

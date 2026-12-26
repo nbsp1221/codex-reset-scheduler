@@ -27,6 +27,7 @@ export type RateLimitsSnapshot = Readonly<{
   primary: RateLimitWindow | null;
   secondary: RateLimitWindow | null;
   resetCredits: ResetCreditsSnapshot | null;
+  displayIncomplete?: boolean;
 }>;
 
 export type ChatgptAccount = Readonly<{

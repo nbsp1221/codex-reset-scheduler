@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
-import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  symlink,
+  rename,
+  readFile,
+  realpath,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { arch, homedir, release } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -170,9 +178,16 @@ async function createLauncher(root) {
     { mode: 0o700 },
   );
   if (process.platform !== "win32") {
-    // A shebang script is directly executable by the unchanged product spawn path.
-    await writeFile(
+    const standalone = join(root, "standalone");
+    const release = join(standalone, "releases", "A");
+    await mkdir(join(release, "bin"), { recursive: true });
+    await symlink(release, join(standalone, "current"));
+    await symlink(
+      join(standalone, "current", "bin", "codex"),
       join(bin, "codex"),
+    );
+    await writeFile(
+      join(release, "bin", "codex"),
       `#!${process.execPath}\nawait import(${JSON.stringify(pathToFileURL(launcher).href)});\n`,
       { mode: 0o700 },
     );
@@ -259,6 +274,8 @@ async function cleanup(report) {
       const logFiles = [
         { name: "events.jsonl", kind: "file" },
         { name: "events.jsonl.1", kind: "file" },
+        { name: "events.jsonl.v2", kind: "file" },
+        { name: "events.jsonl.v2.1", kind: "file" },
       ];
       const installed = join(
         root,
@@ -283,7 +300,12 @@ async function cleanup(report) {
             kind: "file",
           });
       }
-      for (const name of ["events.jsonl", "events.jsonl.1"]) {
+      for (const name of [
+        "events.jsonl",
+        "events.jsonl.1",
+        "events.jsonl.v2",
+        "events.jsonl.v2.1",
+      ]) {
         const file = join(paths.logDirectory, name);
         if (await exists(file)) {
           const selectors = new Set(plans.map((p) => p.creditSelector));
@@ -576,6 +598,14 @@ async function probe(reportFile) {
       await save(file, f);
       report.cases[name].changedAt = new Date().toISOString();
       assert.ok(Date.now() < firstAt * 1000);
+    }
+    if (process.platform !== "win32") {
+      const rootDir = join(root, "standalone");
+      const updated = join(rootDir, "releases", "B");
+      await rename(join(rootDir, "releases", "A"), updated);
+      await symlink(updated, join(rootDir, "next"));
+      await rename(join(rootDir, "next"), join(rootDir, "current"));
+      report.standaloneUpdated = true;
     }
     report.phase = "wait-for-natural-product-timers";
     await checkpoint(root, report, reportFile);

@@ -85,11 +85,12 @@ export class StateStore {
   async withLock<T>(
     operation: (locked: LockedState) => Promise<T>,
     allowMissing = false,
+    waitMilliseconds = LOCK_WAIT_MILLISECONDS,
   ): Promise<T> {
     await ensurePrivateDirectory(this.#paths.stateDirectory);
     const lockPath = `${this.#paths.lockDirectory}.v2`;
     await ensureLockProtocol(this.#paths.lockDirectory, () => this.load());
-    const marker = await acquireLock(lockPath);
+    const marker = await acquireLock(lockPath, waitMilliseconds);
     try {
       const loaded = await this.#loadPersisted();
       let current: InstallState;
@@ -224,7 +225,10 @@ async function hasLockProtocol(path: string): Promise<boolean> {
   );
 }
 
-async function acquireLock(path: string): Promise<string> {
+async function acquireLock(
+  path: string,
+  waitMilliseconds: number,
+): Promise<string> {
   await rejectSymlinkIfPresent(path, "state lock");
   const marker = `owner-v2.${process.pid}.${randomUUID()}`;
   const prepared = await mkdtemp(`${path}.prepare-`);
@@ -232,9 +236,9 @@ async function acquireLock(path: string): Promise<string> {
     // A terminated process or failed marker write cannot publish an ownerless
     // lock. Prepared directories are private and never considered active.
     await writeFile(join(prepared, marker), "", { mode: 0o600, flag: "wx" });
-    const started = Date.now();
+    const started = performance.now();
     let missingPermissionFailures = 0;
-    while (Date.now() - started < LOCK_WAIT_MILLISECONDS) {
+    while (performance.now() - started < waitMilliseconds) {
       try {
         await rename(prepared, path);
         return marker;
@@ -371,6 +375,7 @@ async function atomicWriteJson(
   path: string,
   state: InstallState,
 ): Promise<void> {
+  decodeInstallState(state);
   const directory = dirname(path);
   const temporary = join(directory, `.state.${randomUUID()}.tmp`);
   await rejectSymlinkIfPresent(path, "state file");

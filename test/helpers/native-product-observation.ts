@@ -51,7 +51,13 @@ export function assertProductLogEvents(
     const result = results[0];
     assert.ok(result);
     assert.ok(events.indexOf(arm) < events.indexOf(result));
-    assert.equal(result.status, "succeeded");
+    if (result.status === "settling") {
+      const confirmation = events.find((event) => event.event === "settled");
+      assert.ok(
+        confirmation?.status === "succeeded" &&
+          events.indexOf(confirmation) > events.indexOf(result),
+      );
+    } else assert.equal(result.status, "succeeded");
     assert.equal(result.outcome, "reset");
   }
 }

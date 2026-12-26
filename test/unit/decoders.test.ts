@@ -52,3 +52,28 @@ test("consume decoder fails closed on a future outcome", () => {
     /outcome is unknown/u,
   );
 });
+
+test("display-only changes leave exact credit details available", () => {
+  const result = decodeRateLimitsResponse({
+    rateLimits: { primary: { usedPercent: 123 } },
+    rateLimitResetCredits: {
+      availableCount: 1,
+      credits: [
+        {
+          id: "synthetic-example",
+          status: "available",
+          resetType: "codexRateLimits",
+          grantedAt: 1,
+          expiresAt: 3,
+          description: {},
+          title: 123,
+        },
+      ],
+    },
+  });
+  assert.equal(result.primary, null);
+  assert.equal(result.displayIncomplete, true);
+  assert.equal(result.resetCredits?.credits?.[0]?.title, null);
+  assert.equal(result.resetCredits.credits[0].description, null);
+  assert.equal(result.resetCredits.detailsComplete, true);
+});

@@ -6,6 +6,7 @@ import test from "node:test";
 
 import {
   armResets,
+  RegistrationError,
   type ArmDependencies,
   type ArmLiveCodex,
 } from "../../src/application/arm-service.js";
@@ -101,7 +102,7 @@ test("arm --all persists independent exact plans without a consume capability", 
   }
 });
 
-test("scheduler failure removes every intended artifact and pauses every plan", async () => {
+test("partial registration preserves the first schedule and removes only the failure", async () => {
   const home = await mkdtemp(join(tmpdir(), "resetrail-arm-rollback-"));
   const paths = managedPaths({ platform: "linux", home, environment: {} });
   const store = new StateStore(paths, () => now);
@@ -179,18 +180,24 @@ test("scheduler failure removes every intended artifact and pauses every plan", 
           { all: true, beforeSeconds: 600, dryRun: false },
           dependencies,
         ),
-      /synthetic scheduler failure/u,
+      (error: unknown) => {
+        assert.ok(error instanceof RegistrationError);
+        assert.equal(error.registered.plans.length, 1);
+        assert.deepEqual(
+          error.failed.map((item) => item.planId),
+          removed,
+        );
+        assert.equal(error.failed[0]?.cleanup, "removed");
+        return true;
+      },
     );
     const state = await store.load();
     assert.ok(state);
     assert.deepEqual(
       state.plans.map((plan) => plan.status),
-      ["paused", "paused"],
+      ["armed", "paused"],
     );
-    assert.deepEqual(
-      new Set(removed),
-      new Set(state.plans.map((plan) => plan.planId)),
-    );
+    assert.deepEqual(new Set(removed), new Set([state.plans[1]?.planId]));
   } finally {
     await rm(home, { recursive: true, force: true });
   }
