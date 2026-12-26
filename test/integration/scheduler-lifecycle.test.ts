@@ -8,6 +8,7 @@ import { creditSelector } from "../../src/domain/policy.js";
 import type { ResetPlan } from "../../src/domain/types.js";
 import { managedPaths } from "../../src/persistence/paths.js";
 import type { CommandRunner } from "../../src/platform/command-runner.js";
+import { WindowsScheduler } from "../../src/scheduler/windows.js";
 import { LaunchdScheduler } from "../../src/scheduler/launchd.js";
 import { SystemdScheduler } from "../../src/scheduler/systemd.js";
 import type { ExecSpec } from "../../src/scheduler/types.js";
@@ -127,3 +128,62 @@ function action(home: string): ExecSpec {
     stderrPath: join(home, "stderr.log"),
   };
 }
+
+test("registered inactive tasks report disabled or inactive and preserve OS launch diagnostics", async () => {
+  const paths = managedPaths({
+    platform: "linux",
+    home: tmpdir(),
+    environment: {},
+  });
+  const completed = (stdout: string) =>
+    Promise.resolve({ exitCode: 0, stdout, stderr: "" });
+  const linux = new SystemdScheduler(paths, (_, args) =>
+    completed(
+      args.some((arg) => arg.endsWith(".service"))
+        ? "ExecStart={ path=/synthetic/node ; argv[]=... }\nResult=exit-code"
+        : "LoadState=loaded\nUnitFileState=enabled\nActiveState=inactive",
+    ),
+  );
+  const systemd = await linux.inspect(plan("systemd", tmpdir()));
+  assert.equal(systemd.active, false);
+  assert.equal(systemd.node, "/synthetic/node");
+  assert.equal(systemd.lastResult, "exit-code");
+  const macPlan = plan("launchd", tmpdir());
+  const mac = new LaunchdScheduler(paths, (_, args) =>
+    completed(
+      args.includes("print-disabled")
+        ? `"dev.resetrail.plan.${macPlan.planId}" => disabled`
+        : "program = /synthetic/node",
+    ),
+  );
+  assert.equal((await mac.inspect(macPlan)).enabled, false);
+  const windows = new WindowsScheduler(
+    () =>
+      completed(
+        "<Task><Settings><Enabled>false</Enabled></Settings><Command>C:\\tools\\node.exe</Command></Task>",
+      ),
+    "synthetic",
+  );
+  const task = await windows.inspect(plan("task-scheduler", tmpdir()));
+  assert.equal(task.installed, true);
+  assert.equal(task.enabled, false);
+  assert.equal(task.node, "C:\\tools\\node.exe");
+});
+
+test("removal reports access failures rather than claiming the task was absent", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "scheduler-removal-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const paths = managedPaths({ platform: "linux", home, environment: {} });
+  const denied: CommandRunner = () =>
+    Promise.resolve({ exitCode: 1, stdout: "", stderr: "permission denied" });
+  for (const adapter of [
+    new SystemdScheduler(paths, denied),
+    new LaunchdScheduler(paths, denied),
+    new WindowsScheduler(denied, "synthetic"),
+  ]) {
+    await assert.rejects(
+      adapter.remove(plan("systemd", home)),
+      /removal unverified/u,
+    );
+  }
+});

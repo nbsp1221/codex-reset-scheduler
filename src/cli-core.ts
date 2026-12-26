@@ -5,14 +5,15 @@ import { ResetrailError, SafetyError } from "./domain/errors.js";
 import {
   buildTriggerPlan,
   creditSelector,
-  eligibleCredits,
+  selectTargets,
   parseDurationSeconds,
-  selectCredit,
 } from "./domain/policy.js";
 import { connectLiveCodex } from "./codex/live.js";
 import { VERSION } from "./version.js";
 import {
   armResets,
+  RegistrationError,
+  checkReservations,
   defaultArmDependencies,
 } from "./application/arm-service.js";
 import {
@@ -21,6 +22,8 @@ import {
   planStatus,
   readAuditLog,
 } from "./application/plan-operations.js";
+import { managedPaths } from "./persistence/paths.js";
+import { StateStore } from "./persistence/state-store.js";
 import { runWorker } from "./application/worker-service.js";
 import {
   inspectSchedulerEnvironment,
@@ -40,12 +43,16 @@ export type CliDependencies = Readonly<{
   connect: () => Promise<ReadSession>;
   now: () => Date;
   platform?: NodeJS.Platform;
+  readState?: StateStore["load"];
+  schedules?: typeof planStatus;
   inspectScheduler?: () => Promise<DoctorSchedulerReport>;
   stdout: (text: string) => void;
   stderr: (text: string) => void;
 }>;
 
 const defaultDependencies: CliDependencies = {
+  readState: () => new StateStore(managedPaths()).load(),
+  schedules: planStatus,
   connect: async () => {
     const live = await connectLiveCodex();
     return {
@@ -66,6 +73,7 @@ function parseCliArguments(arguments_: readonly string[]) {
     args: [...arguments_],
     allowPositionals: true,
     strict: true,
+    tokens: true,
     options: {
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
@@ -76,8 +84,57 @@ function parseCliArguments(arguments_: readonly string[]) {
       "dry-run": { type: "boolean", default: false },
       yes: { type: "boolean", default: false },
       plan: { type: "string" },
+      replace: { type: "string" },
+      refresh: { type: "boolean" },
     },
   });
+}
+
+const commandOptions: Record<string, readonly string[]> = {
+  version: [],
+  doctor: [],
+  resets: ["timezone"],
+  plan: ["credit", "all", "before", "timezone"],
+  arm: ["replace", "credit", "all", "before", "yes", "dry-run"],
+  status: ["plan", "refresh"],
+  disarm: ["plan", "all", "yes", "dry-run"],
+  logs: ["plan"],
+  gc: ["dry-run"],
+  __worker: ["plan"],
+};
+
+function validateOptions(
+  command: string,
+  args: ReturnType<typeof parseCliArguments>,
+) {
+  if (!Object.hasOwn(commandOptions, command)) return;
+  const allowed = new Set(["json", ...(commandOptions[command] ?? [])]);
+  for (const token of args.tokens) {
+    if (token.kind !== "option") continue;
+    if (!allowed.delete(token.name))
+      throw new SafetyError(
+        `Invalid or repeated option --${token.name} for ${command}.`,
+        "invalid_arguments",
+      );
+  }
+  if (
+    args.values.replace !== undefined &&
+    ["before", "all", "credit"].some((option) => !allowed.has(option))
+  )
+    throw new SafetyError(
+      "Replacement preserves the original target and time window.",
+      "invalid_arguments",
+    );
+  if (args.values.refresh && !args.values.plan)
+    throw new SafetyError("Refresh requires --plan.", "invalid_arguments");
+  if (
+    args.values.all &&
+    (args.values.credit !== undefined || args.values.plan !== undefined)
+  )
+    throw new SafetyError(
+      "Cannot combine --all with an exact selection.",
+      "invalid_arguments",
+    );
 }
 
 export async function runCli(
@@ -113,6 +170,7 @@ export async function runCli(
   }
 
   try {
+    validateOptions(command, parsed);
     switch (command) {
       case "version":
         output(command, { version: VERSION }, json, dependencies);
@@ -134,6 +192,9 @@ export async function runCli(
         );
       case "arm": {
         const armOptions = {
+          ...(parsed.values.replace === undefined
+            ? {}
+            : { replace: parsed.values.replace }),
           ...(selector === undefined ? {} : { selector }),
           all,
           beforeSeconds: parseDurationSeconds(before),
@@ -162,7 +223,12 @@ export async function runCli(
         return 0;
       }
       case "status":
-        output("status", await planStatus(planSelector), json, dependencies);
+        output(
+          "status",
+          await planStatus(planSelector, undefined, parsed.values.refresh),
+          json,
+          dependencies,
+        );
         return 0;
       case "disarm":
         if (!dryRun && !yes)
@@ -188,12 +254,6 @@ export async function runCli(
         output("gc", await garbageCollect(dryRun), json, dependencies);
         return 0;
       case "__worker": {
-        if (dryRun) {
-          throw new SafetyError(
-            "The internal worker does not support --dry-run; no work was performed.",
-            "invalid_arguments",
-          );
-        }
         if (planSelector === undefined) {
           throw new SafetyError(
             "Internal worker requires an exact --plan ID.",
@@ -262,8 +322,16 @@ async function doctor(
     ]);
     const scheduler = await (dependencies.inspectScheduler?.() ??
       inspectSchedulerEnvironment());
+    const schedules = await dependencies.schedules?.();
+    const affected =
+      schedules?.plans.filter((plan) => plan.issues.length > 0) ?? [];
+    const ok =
+      scheduler.ready &&
+      Boolean(account.email?.trim()) &&
+      affected.length === 0;
     const data = {
-      ok: scheduler.ready,
+      ok,
+      affected,
       node: process.version,
       platform: process.platform,
       architecture: process.arch,
@@ -271,14 +339,16 @@ async function doctor(
       codexVersion: session.version,
       accountType: account.type,
       accountPlan: account.planType,
-      accountIdentityAvailable: account.email !== null,
+      accountIdentityAvailable: Boolean(account.email?.trim()),
+      displayIncomplete:
+        Boolean(limits.displayIncomplete) || account.planType === "unknown",
       resetDetailsAvailable: limits.resetCredits?.credits != null,
       resetDetailsComplete: limits.resetCredits?.detailsComplete ?? false,
       availableResetCount: limits.resetCredits?.availableCount ?? 0,
       scheduler,
     };
     output("doctor", data, json, dependencies);
-    return scheduler.ready ? 0 : 1;
+    return ok ? 0 : 1;
   } finally {
     await session.close();
   }
@@ -300,6 +370,7 @@ async function resets(
       availableCount: summary?.availableCount ?? 0,
       detailsAvailable: summary?.credits != null,
       detailsComplete: summary?.detailsComplete ?? false,
+      displayIncomplete: snapshot.displayIncomplete ?? false,
       resets: credits.map((credit) => ({
         selector: creditSelector(credit.id),
         status: credit.status,
@@ -340,18 +411,17 @@ async function planCommand(
   }
   const zone = validateTimezone(options.timezone);
   const beforeSeconds = parseDurationSeconds(options.before);
-  const now = dependencies.now();
-  const nowSeconds = Math.floor(now.getTime() / 1_000);
   const session = await dependencies.connect();
   try {
     const snapshot = await session.readRateLimits();
-    const eligible = eligibleCredits(
+    const nowSeconds = Math.floor(dependencies.now().getTime() / 1000);
+    const chosen = selectTargets(
       snapshot.resetCredits?.credits ?? null,
       nowSeconds,
+      options.all,
+      options.selector,
     );
-    const chosen = options.all
-      ? eligible
-      : [selectCredit(eligible, options.selector)];
+    checkReservations((await dependencies.readState?.())?.plans ?? [], chosen);
     const plans = chosen.map((credit) => {
       if (credit.expiresAt === null) {
         throw new SafetyError(
@@ -360,6 +430,9 @@ async function planCommand(
         );
       }
       const trigger = buildTriggerPlan({
+        platform: managedPaths({
+          platform: dependencies.platform ?? process.platform,
+        }).platform,
         expiresAt: credit.expiresAt,
         beforeSeconds,
         nowSeconds,
@@ -384,6 +457,7 @@ async function planCommand(
         dryRun: true,
         timezone: zone,
         beforeSeconds,
+        detailsComplete: snapshot.resetCredits?.detailsComplete ?? false,
         plannedResetCount: plans.length,
         plans,
       },
@@ -458,20 +532,36 @@ function renderHuman(command: string, data: unknown): string {
       `Reset details: ${value.resetDetailsAvailable === true ? "available" : "unavailable"}`,
       `Available resets: ${String(value.availableResetCount)}`,
       ...warnings,
+      ...(value.displayIncomplete
+        ? ["Some display fields are unavailable."]
+        : []),
+      ...(value.affected as { planId: string; issues: string[] }[]).map(
+        (plan) => `- ${plan.planId} ${plan.issues.join(", ")}`,
+      ),
     ].join("\n");
   }
   if (command === "resets") {
     const value = data as {
       availableCount: number;
+      displayIncomplete: boolean;
+      detailsComplete: boolean;
       resets: { selector: string; expiresLocal: string | null }[];
     };
     const rows = value.resets.map(
       (reset) => `- ${reset.selector}: ${reset.expiresLocal ?? "no expiry"}`,
     );
-    return [`Available resets: ${value.availableCount}`, ...rows].join("\n");
+    return [
+      `Available resets: ${value.availableCount}`,
+      ...(value.detailsComplete ? [] : ["Credit details incomplete."]),
+      ...(value.displayIncomplete
+        ? ["Some display fields are unavailable."]
+        : []),
+      ...rows,
+    ].join("\n");
   }
   if (command === "plan") {
     const value = data as {
+      detailsComplete: boolean;
       plans: {
         selector: string;
         expiresLocal: string;
@@ -484,18 +574,38 @@ function renderHuman(command: string, data: unknown): string {
       `  scheduler ${plan.nativeScheduler}`,
       ...plan.triggerTimes.map((time) => `  trigger ${time}`),
     ]);
-    return ["Dry-run plan (no changes):", ...rows].join("\n");
+    return [
+      "Dry-run plan (no changes):",
+      ...(value.detailsComplete
+        ? []
+        : [
+            "Credit details incomplete. Interactive confirmation requires a complete list.",
+          ]),
+      ...rows,
+    ].join("\n");
   }
   if (command === "arm") {
     const value = data as {
       dryRun: boolean;
-      plans: { selector: string; expiresAt: string }[];
+      plans: {
+        selector: string;
+        expiresAt: string;
+        planId: string;
+        triggerTimes: string[];
+        binding: string;
+      }[];
+      warnings: string[];
     };
     return [
       value.dryRun ? "Arm preview (no changes):" : "Armed reset schedules:",
-      ...value.plans.map(
-        (plan) => `- ${plan.selector}: expires ${plan.expiresAt}`,
-      ),
+      ...value.warnings,
+      ...value.plans.flatMap((plan) => [
+        `- ${plan.selector} expires ${plan.expiresAt} (Codex ${plan.binding})`,
+        `  first trigger ${plan.triggerTimes[0]}`,
+        ...(value.dryRun
+          ? []
+          : [`  codex-reset-scheduler status --plan ${plan.planId}`]),
+      ]),
     ].join("\n");
   }
   return JSON.stringify(data, null, 2);
@@ -512,6 +622,27 @@ function reportError(
   json: boolean,
   dependencies: CliDependencies,
 ): number {
+  if (error instanceof RegistrationError) {
+    const { registered, failed } = error;
+    dependencies.stderr(
+      json
+        ? JSON.stringify({
+            schemaVersion: 1,
+            ok: false,
+            error: { code: error.code, message: error.message },
+            registered,
+            failed,
+          }) + "\n"
+        : [
+            error.message,
+            renderHuman("arm", registered),
+            ...failed.map(
+              (item) => `- ${item.planId} ${item.reason} (${item.cleanup})`,
+            ),
+          ].join("\n") + "\n",
+    );
+    return error.exitCode;
+  }
   const resetrail =
     error instanceof ResetrailError
       ? error
@@ -540,7 +671,8 @@ Usage:
   codex-reset-scheduler resets [--timezone <IANA>] [--json]
   codex-reset-scheduler plan [--credit <selector> | --all] [--before 10m] [--json]
   codex-reset-scheduler arm [--credit <selector> | --all] [--before 10m] [--yes] [--dry-run] [--json]
-  codex-reset-scheduler status [--plan <id-or-selector>] [--json]
+  codex-reset-scheduler arm --replace <plan-id> [--yes] [--dry-run] [--json]
+  codex-reset-scheduler status [--plan <id-or-selector>] [--refresh] [--json]
   codex-reset-scheduler disarm [--plan <id> | --all] [--yes] [--dry-run] [--json]
   codex-reset-scheduler logs [--plan <id-or-selector>] [--json]
   codex-reset-scheduler gc [--dry-run] [--json]

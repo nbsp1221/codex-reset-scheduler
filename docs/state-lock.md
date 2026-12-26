@@ -3,8 +3,11 @@
 State-writing commands and workers share one state lock. A worker holds it
 through account checks, persistence of the attempt UUID, the exact-credit
 request, and its follow-up read. A slow app-server can therefore delay other
-mutations. After five seconds, a competing command returns `state_locked`; retry
-after the worker finishes. `status` reads state without this lock. A status
+mutations. Interactive writers wait up to five seconds. Scheduled workers wait
+up to 15 seconds so a slow neighboring plan can finish. This wait and runtime
+checks count against the worker's 41-second request budget, leaving time to
+persist results and close before a 45-second native cutoff. On `state_locked`,
+retry after the owner finishes. `status` reads state without this lock. A status
 snapshot is not proof that an irreversible request has completed.
 
 `attempt_in_flight` is a separate refusal: a persisted ambiguous attempt cannot
@@ -71,15 +74,15 @@ the transition. Before the first mutating command with v2:
    Inspect current visible credits and explicitly approve any new schedules; old
    schedules are not silently rebound or upgraded.
 
-Definite rename collisions are retried within the same five-second budget,
-including when the previous owner has already released the path. I/O and
-permission errors are propagated. Windows can report `EPERM` for an existing
-directory collision; it is considered contention only when that directory is
-actually observed. If inspection instead finds the path absent, publication
-alone is retried up to four times with 100 milliseconds of total backoff within
-the acquisition budget. This is not proof of contention or permission to recover
-an owner. Persistent `EPERM` is still propagated; unsafe paths and inspection
-errors are not retried through this absent-path allowance.
+Definite rename collisions are retried within the acquisition budget, including
+when the previous owner has already released the path. I/O and permission errors
+are propagated. Windows can report `EPERM` for an existing directory collision;
+it is considered contention only when that directory is actually observed. If
+inspection instead finds the path absent, publication alone is retried up to
+four times with 100 milliseconds of total backoff within the acquisition budget.
+This is not proof of contention or permission to recover an owner. Persistent
+`EPERM` is still propagated; unsafe paths and inspection errors are not retried
+through this absent-path allowance.
 
 An old worker that is triggered after v2 installation will stop with
 `state_locked`. Its scheduled runtime still uses the previous protocol. Finish

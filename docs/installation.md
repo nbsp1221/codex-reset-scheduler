@@ -96,6 +96,40 @@ Before using a new build with existing schedules, follow the
 keep their immutable previous runtimes; installing the CLI alone does not
 upgrade them.
 
+### Replacing a schedule
+
+On an installation using the current lock protocol, use `status` after a Codex
+or Node upgrade. Check the plan's `binding`, `issues` and `latestFailure`. A
+missing executable in an old plan can coexist with a healthy shell. An unknown
+scheduler or Node status means the CLI could not verify it. `doctor` includes
+affected active plans in its report.
+
+For an idle `armed` plan without an attempt, review and approve the replacement
+using the exact plan ID from `status`.
+
+```sh
+codex-reset-scheduler arm --replace <plan-id> --dry-run
+codex-reset-scheduler arm --replace <plan-id>
+codex-reset-scheduler status
+```
+
+Replacement preserves the account, Codex home, credit, grant time, expiry and
+activation window. It uses a new plan ID and the current worker, Node and Codex.
+It cannot be combined with `--before`, `--credit` or `--all`. It requires
+complete credit details. During installation the new plan remains paused. The
+switch rechecks both plans under the state lock and changes them together. If
+the old plan starts an attempt or is cancelled, the switch is refused. Check
+both IDs after an interruption. A leftover `replacement_pending` plan can be
+disarmed by ID after confirming the installer has stopped. Run `gc` to retry
+cleanup of a replaced plan if its scheduler removal failed.
+
+Supported standalone entries end in `standalone/current/bin/codex` (or
+`codex.exe`) and must resolve to the corresponding binary beneath the same
+`standalone/releases/<release>`. A broken or redirected entry stops the worker.
+It never searches the scheduler's PATH for a substitute. Other layouts retain
+the resolved executable path. Keep the recorded Node executable installed until
+the plan completes or is explicitly replaced.
+
 ## Runtime and device requirements
 
 codex-reset-scheduler needs a current Codex CLI and detailed banked reset rows

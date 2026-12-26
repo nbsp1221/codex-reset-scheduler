@@ -75,3 +75,23 @@ test("selectors do not expose raw IDs and resolve exactly one credit", () => {
   assert.equal(selectCredit([target], selector), target);
   assert.throws(() => selectCredit([target], "missing"), /not found/);
 });
+
+test("launchd calculation rounds once and rejects the final unsafe minute", () => {
+  const trigger = buildTriggerPlan({
+    platform: "launchd",
+    nowSeconds: 1000,
+    expiresAt: 1790,
+    beforeSeconds: 600,
+  });
+  assert.ok(trigger.triggerTimes.every((t) => t % 60 === 0 && t < 1760));
+  assert.throws(
+    () =>
+      buildTriggerPlan({
+        platform: "launchd",
+        nowSeconds: 1021,
+        expiresAt: 1080,
+        beforeSeconds: 600,
+      }),
+    { code: "no_safe_trigger" },
+  );
+});

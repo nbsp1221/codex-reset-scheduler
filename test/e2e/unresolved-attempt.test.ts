@@ -147,7 +147,10 @@ for (const outcome of ["reset", "alreadyRedeemed", "noCredit"] as const) {
         const attempt = (await harness.plan()).attempt;
         assert.ok(attempt);
         await harness.disarm(id);
-        assert.equal((await harness.plan()).status, "disarmed");
+        assert.equal(
+          (await harness.plan()).status,
+          targetRetired ? result.status : "disarmed",
+        );
         assert.deepEqual((await harness.plan()).attempt, attempt);
         assert.deepEqual(harness.removed, [id]);
 

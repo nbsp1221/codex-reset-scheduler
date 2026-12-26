@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, URL } from "node:url";
 
 import spawn from "cross-spawn";
+import { smokeUpgrade } from "./upgrade-smoke.mjs";
 
 function run(executable, args, options) {
   const result = spawn.sync(executable, args, {
@@ -110,6 +111,8 @@ async function smokePackage(spec, expectedVersion) {
       join(home, "Library", "Application Support", "Resetrail"),
     ])
       await assert.rejects(access(state), { code: "ENOENT" });
+    if (process.platform === "linux")
+      await smokeUpgrade(temporary, environment);
     console.log(
       "Installed package and dist-only runtime smoke passed: codex-reset-scheduler@" +
         expectedVersion,

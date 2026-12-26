@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { planLog } from "../../src/persistence/audit-log.js";
 import { accountFingerprint } from "../../src/codex/account.js";
 import {
   runWorker,
@@ -698,4 +699,135 @@ test("clock rollback after attempt persistence defers without losing the UUID", 
   } finally {
     await harness.cleanup();
   }
+});
+
+test("early launch skips the account connection and duplicate target rows refuse delivery", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.cleanup());
+  const snap = snapshot(true);
+  const credits = snap.resetCredits?.credits;
+  assert.ok(credits);
+  const client = fakeClient({
+    read: () => ({
+      ...snap,
+      resetCredits: {
+        availableCount: credits.length * 2,
+        credits: [...credits, ...credits],
+        detailsComplete: true,
+      },
+    }),
+    consume: () => assert.fail("must not send"),
+  });
+  const deps = harness.dependencies(client);
+  const early = await runWorker(harness.plan.planId, {
+    ...deps,
+    now: () => new Date((harness.plan.notBefore - 1) * 1000),
+    connect: () => assert.fail("too early"),
+  });
+  assert.equal(early.event, "too-early-noop");
+  await assert.rejects(runWorker(harness.plan.planId, deps), {
+    code: "duplicate_credit",
+  });
+  assert.equal((await harness.store.load())?.plans[0]?.attempt, null);
+});
+
+test("a confirmed response survives failed follow-up and reconciliation sends nothing", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.cleanup());
+  let reads = 0,
+    sends = 0;
+  const deps = harness.dependencies(
+    fakeClient({
+      read: () => {
+        if (++reads === 2) throw new Error("synthetic-private-error");
+        return snapshot(reads === 1);
+      },
+      consume: () => {
+        sends++;
+        return Promise.resolve("reset");
+      },
+    }),
+  );
+  await assert.rejects(
+    runWorker(harness.plan.planId, deps),
+    /synthetic-private-error/u,
+  );
+  assert.equal((await harness.store.load())?.plans[0]?.status, "settling");
+  const log = await readFile(planLog(deps.paths.auditLog), "utf8");
+  assert.match(log, /consume-result.*reset[\s\S]*followup_failed/u);
+  assert.doesNotMatch(log, /synthetic-private-error|synthetic-target/u);
+  assert.equal(
+    (await runWorker(harness.plan.planId, deps)).status,
+    "succeeded",
+  );
+  assert.equal(sends, 1);
+});
+
+test("two distinct workers tolerate six seconds of lock contention without sharing attempts", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.cleanup());
+  const a = harness.plan;
+  const b = {
+    ...a,
+    planId: "00000000-0000-4000-8000-000000000011",
+    creditId: "synthetic-second",
+    creditSelector: creditSelector("synthetic-second"),
+  };
+  await harness.store.withLock(async (locked) => {
+    const state = locked.get();
+    await locked.save({
+      ...state,
+      revision: state.revision + 1,
+      plans: [a, b],
+    });
+  });
+  const sent = new Map<string, string>();
+  let start: () => void = () => undefined;
+  const entered = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  function clientFor(plan: ResetPlan) {
+    return fakeClient({
+      read: () => {
+        const credits = sent.has(plan.creditId)
+          ? []
+          : [
+              {
+                ...plan,
+                id: plan.creditId,
+                status: "available" as const,
+                title: null,
+                description: null,
+              },
+            ];
+        return {
+          primary: null,
+          secondary: null,
+          resetCredits: {
+            availableCount: credits.length,
+            credits,
+            detailsComplete: true,
+          },
+        };
+      },
+      consume: async (id, key) => {
+        assert.equal(id, plan.creditId);
+        assert.ok(!sent.has(id));
+        sent.set(id, key);
+        if (plan === a) {
+          start();
+          await new Promise((resolve) => setTimeout(resolve, 6000));
+        }
+        return "reset";
+      },
+    });
+  }
+  const first = runWorker(a.planId, harness.dependencies(clientFor(a)));
+  await Promise.race([entered, first]);
+  const second = runWorker(b.planId, harness.dependencies(clientFor(b)));
+  assert.deepEqual(
+    (await Promise.all([first, second])).map((item) => item.status),
+    ["succeeded", "succeeded"],
+  );
+  assert.equal(new Set(sent.values()).size, 2);
 });

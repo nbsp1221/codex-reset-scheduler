@@ -23,6 +23,12 @@ synchronous test callback observes product storage at receipt of consume, before
 any fake effect or response. Logs check required event counts/order and
 forbidden consume results while permitting unrelated informational events.
 
+On Linux and macOS the fixture switches the standalone link to another release
+and moves the original release before natural timer delivery. Windows keeps its
+compiled, pinned fixture. The Linux installed-package smoke test separately
+executes the generated service command with stub scheduler tools, broken links,
+an out-of-tree target and a failed follow-up read.
+
 Reports cover normal exact-target processing, cancellation, account/target
 change blocking, persist-before-consume UUID evidence, status/logs, and cleanup.
 

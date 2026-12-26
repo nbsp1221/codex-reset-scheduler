@@ -134,7 +134,17 @@ codex-reset-scheduler status
 The interactive command shows a fresh preview and asks for `ARM <selector>`.
 Confirmation creates a local plan and native schedule; it does not redeem the
 reset immediately. Save the plan ID from the output and verify that `status`
-shows `armed` with an installed, enabled scheduler.
+shows `armed` with an installed, enabled scheduler. Check `issues` and
+`nextTrigger` too. An idle reservation can still have a missing executable or no
+future trigger. `preparedCount` counts persisted preparations, including ones
+interrupted before sending.
+
+For `arm --all`, selection and approval cover the whole batch. Once native
+registration starts, successful schedules survive another registration's
+failure. The CLI exits nonzero and reports `registered` and `failed` separately.
+Review each plan before retrying. A failed idle registration is paused. Disarm
+that plan before retrying just its credit. An audit warning alone leaves the
+registration intact.
 
 Every plan binds one current exact credit, account, expiry, and worker snapshot.
 New promotional grants are not guaranteed and require separate explicit
@@ -179,6 +189,11 @@ change native schedules; the next state-writing operation persists that
 transition under the state lock. Expiry never proves that a reset was consumed.
 Unresolved attempts and `settling` plans retain their reconciliation state.
 
+For a plan in `settling`, `status --plan <plan-id> --refresh` checks the
+original account and reads current credit details. The command reports
+`target_retired`, `target_present` or `incomplete` without changing the plan or
+sending a redemption request. It cannot resolve an ambiguous `attempting` plan.
+
 Logs record arming and worker events. Confirm cancellation with `status`; it
 does not currently add a separate disarm audit event. Incomplete credit details
 are never treated as proof of success.
@@ -200,7 +215,11 @@ does not buy usage, configure auto-reload, or change paid-credit settings.
 codex-reset-scheduler starts the local `codex app-server`. It does not read
 `auth.json`, Keychain, Credential Manager, tokens, or cookies, and has no
 telemetry. An armed scheduler uses the private worker snapshot and recorded
-absolute Node and Codex paths, independently of package-manager caches.
+absolute Node and Codex paths, independently of package-manager caches. New
+plans follow a supported standalone Codex `current` link within its own
+installation. Other Codex executables and Node are pinned. See
+[replacing a schedule](docs/installation.md#replacing-a-schedule) after an
+update removes a pinned executable.
 
 ## Commands
 
@@ -211,7 +230,8 @@ codex-reset-scheduler doctor [--json]
 codex-reset-scheduler resets [--timezone <IANA>] [--json]
 codex-reset-scheduler plan [--credit <selector> | --all] [--before 10m] [--json]
 codex-reset-scheduler arm [--credit <selector> | --all] [--before 10m] [--yes] [--dry-run] [--json]
-codex-reset-scheduler status [--plan <id-or-selector>] [--json]
+codex-reset-scheduler arm --replace <plan-id> [--yes] [--dry-run] [--json]
+codex-reset-scheduler status [--plan <id-or-selector>] [--refresh] [--json]
 codex-reset-scheduler disarm [--plan <id> | --all] [--yes] [--dry-run] [--json]
 codex-reset-scheduler logs [--plan <id-or-selector>] [--json]
 codex-reset-scheduler gc [--dry-run] [--json]
